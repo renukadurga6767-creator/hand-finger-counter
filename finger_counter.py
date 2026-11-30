@@ -1,8 +1,10 @@
+
 import cv2
 import mediapipe as mp
 import math
 import time
 
+from collections import deque, Counter
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
@@ -160,6 +162,9 @@ def main():
 
     start_time = time.monotonic()
 
+    # Store finger counts from the last 5 frames
+    count_history = deque(maxlen=5)
+
 
     try:
 
@@ -237,10 +242,24 @@ def main():
                     )
 
 
-            # Display total count
+            # ==========================================
+            # COUNT STABILIZATION (5-FRAME HISTORY)
+            # ==========================================
+
+            # Store current raw count
+            count_history.append(total_fingers)
+
+            # Select the most frequent count in recent frames
+            stable_count = Counter(count_history).most_common(1)[0][0]
+
+
+            # ==========================================
+            # DISPLAY TOTAL FINGER COUNT
+            # ==========================================
+
             cv2.putText(
                 frame,
-                f"TOTAL FINGERS: {total_fingers}",
+                f"TOTAL FINGERS: {stable_count}",
                 (30, 50),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 1,
