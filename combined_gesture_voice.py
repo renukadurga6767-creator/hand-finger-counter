@@ -15,7 +15,8 @@ GESTURE_MESSAGES = {
     "HELLO": "Hello! Nice to meet you.",
     "GOODBYE": "Goodbye! I will see you later.",
     "GO": "Go! It's time to leave.",
-    "COME": "Come here!"
+    "COME": "Come here!",
+    "REPEAT": "Let's do it again!"
 }
 
 speech_queue = queue.Queue(maxsize=8)
@@ -101,6 +102,17 @@ FACE_POSITION_GRACE_SECONDS = 0.75
 HAND_LOST_GRACE_SECONDS = 0.60
 REQUIRED_FOLD_CYCLES = 2
 
+# REPEAT circular-motion settings (from the separately tested detector).
+REPEAT_HISTORY_SECONDS = 4.0
+REPEAT_MIN_SAMPLES = 12
+REPEAT_MIN_RADIUS = 0.018
+REPEAT_MIN_ROTATION_DEG = 255
+REPEAT_MIN_DIRECTION_CONSISTENCY = 0.65
+REPEAT_MIN_PATH_LENGTH = 0.10
+REPEAT_MAX_RADIUS_VARIATION = 0.65
+REPEAT_COOLDOWN_SECONDS = 1.5
+REPEAT_DISPLAY_SECONDS = 1.5
+
 HAND_CONNECTIONS = [
     (0,1),(1,2),(2,3),(3,4),(0,5),(5,6),(6,7),(7,8),
     (5,9),(9,10),(10,11),(11,12),(9,13),(13,14),(14,15),(15,16),
@@ -130,6 +142,19 @@ def index_only_pose(hand):
     other_curled = all(d(hand[tip], wrist) < d(hand[pip], wrist) * 1.12
                        for tip, pip in ((12,10),(16,14),(20,18)))
     return index_extended and other_curled
+
+def repeat_index_only_pose(hand):
+    """REPEAT pose: index extended; middle, ring and little fingers folded."""
+    wrist = hand[0]
+    def d(a, b):
+        return math.hypot(a.x - b.x, a.y - b.y)
+    index_extended = d(hand[8], wrist) > d(hand[6], wrist) * 1.03
+    other_fingers_folded = all(
+        d(hand[tip], wrist) < d(hand[pip], wrist) * 1.18
+        for tip, pip in ((12, 10), (16, 14), (20, 18))
+    )
+    return index_extended and other_fingers_folded
+
 
 def sort_hands(hands, w, h):
     data = []
@@ -435,6 +460,113 @@ class GoodbyeDetector:
         return False, "READY", self.fold_cycles
 
 
+# ===================== REPEAT CIRCULAR-MOTION DETECTOR =====================
+class RepeatGestureDetector:
+    def __init__(self):
+        self.points = deque()
+        self.last_trigger_time = -REPEAT_COOLDOWN_SECONDS
+        self.detected_until = 0.0
+        self.last_rotation = 0.0
+        self.last_consistency = 0.0
+        self.last_radius = 0.0
+        self.status = "SHOW INDEX FINGER"
+
+    def reset_tracking(self, clear_metrics=False):
+        self.points.clear()
+        if clear_metrics:
+            self.last_rotation = 0.0
+            self.last_consistency = 0.0
+            self.last_radius = 0.0
+
+    def update(self, hand, now):
+        """Return True only when a new complete circular REPEAT gesture is recognized."""
+        if not repeat_index_only_pose(hand):
+            self.reset_tracking()
+            self.status = "SHOW INDEX-ONLY POSE"
+            return False
+
+        tip = hand[8]
+        self.points.append((now, float(tip.x), float(tip.y)))
+
+        while self.points and now - self.points[0][0] > REPEAT_HISTORY_SECONDS:
+            self.points.popleft()
+
+        if now - self.last_trigger_time < REPEAT_COOLDOWN_SECONDS:
+            remaining = REPEAT_COOLDOWN_SECONDS - (now - self.last_trigger_time)
+            self.status = f"COOLDOWN {remaining:.1f}s"
+            return False
+
+        if len(self.points) < REPEAT_MIN_SAMPLES:
+            self.status = f"DRAW ONE CIRCLE ({len(self.points)}/{REPEAT_MIN_SAMPLES})"
+            return False
+
+        xs = [p[1] for p in self.points]
+        ys = [p[2] for p in self.points]
+        center_x = sum(xs) / len(xs)
+        center_y = sum(ys) / len(ys)
+
+        radii = [
+            math.hypot(x - center_x, y - center_y)
+            for x, y in zip(xs, ys)
+        ]
+        mean_radius = sum(radii) / len(radii)
+
+        if mean_radius < REPEAT_MIN_RADIUS:
+            self.status = "MAKE A LARGER CIRCLE"
+            return False
+
+        radius_std = math.sqrt(
+            sum((r - mean_radius) ** 2 for r in radii) / len(radii)
+        )
+        radius_variation = radius_std / mean_radius
+
+        angles = [
+            math.atan2(y - center_y, x - center_x)
+            for x, y in zip(xs, ys)
+        ]
+
+        signed_rotation = 0.0
+        total_angular_motion = 0.0
+        for previous, current in zip(angles, angles[1:]):
+            delta = (current - previous + math.pi) % (2 * math.pi) - math.pi
+            if abs(delta) > math.radians(75):
+                continue
+            signed_rotation += delta
+            total_angular_motion += abs(delta)
+
+        rotation_deg = abs(math.degrees(signed_rotation))
+        direction_consistency = (
+            abs(signed_rotation) / total_angular_motion
+            if total_angular_motion > 0 else 0.0
+        )
+        path_length = sum(
+            math.hypot(xs[i] - xs[i - 1], ys[i] - ys[i - 1])
+            for i in range(1, len(xs))
+        )
+
+        self.last_rotation = rotation_deg
+        self.last_consistency = direction_consistency
+        self.last_radius = mean_radius
+
+        circle_shape_ok = radius_variation <= REPEAT_MAX_RADIUS_VARIATION
+        rotation_ok = rotation_deg >= REPEAT_MIN_ROTATION_DEG
+        direction_ok = direction_consistency >= REPEAT_MIN_DIRECTION_CONSISTENCY
+        movement_ok = path_length >= REPEAT_MIN_PATH_LENGTH
+
+        if circle_shape_ok and rotation_ok and direction_ok and movement_ok:
+            self.last_trigger_time = now
+            self.detected_until = now + REPEAT_DISPLAY_SECONDS
+            self.status = "REPEAT DETECTED!"
+            self.reset_tracking()
+            return True
+
+        self.status = (
+            f"ROT: {rotation_deg:.0f}/{REPEAT_MIN_ROTATION_DEG} deg | "
+            f"CIRCLE: {'OK' if circle_shape_ok else 'KEEP CIRCULAR'}"
+        )
+        return False
+
+
 # ===================== MAIN APPLICATION =====================
 def main():
     base_options = python.BaseOptions(model_asset_path=MODEL_PATH)
@@ -451,10 +583,16 @@ def main():
     if not camera.isOpened():
         print("Error: Could not open camera")
         landmarker.close()
+        try:
+            speech_queue.put(None, timeout=1.0)
+            speech_thread.join(timeout=3.0)
+        except queue.Full:
+            pass
         return
 
     face_detector = cv2.CascadeClassifier(cv2.data.haarcascades + "haarcascade_frontalface_default.xml")
     goodbye_detector = GoodbyeDetector()
+    repeat_detector = RepeatGestureDetector()
     start_time = time.monotonic()
     wave_history = deque()
     last_hello_time = -WAVE_COOLDOWN_SECONDS
@@ -462,10 +600,12 @@ def main():
     goodbye_display_until = 0.0
     come_display_until = 0.0
     go_display_until = 0.0
+    repeat_display_until = 0.0
     hello_direction_changes = 0
     hello_movement = 0.0
     hello_status = "SHOW HAND"
     goodbye_status = "NO HAND"
+    repeat_status = "NO HAND"
     come_curve_ratio = [1.0, 1.0]
     go_curve_ratio = [1.0, 1.0]
     last_timestamp_ms = 0
@@ -476,10 +616,13 @@ def main():
     print("GO: two index fingers inward -> curve outward")
     print("HELLO: open palm wave left-right")
     print("GOODBYE: hand beside face, fold/open twice")
+    print("REPEAT: show one index finger and draw one complete circle")
     print("Press Q to quit")
     print("="*60)
 
     try:
+        cv2.namedWindow("AI Hand Gestures", cv2.WINDOW_NORMAL)
+        cv2.resizeWindow("AI Hand Gestures", 1280, 720)
         while True:
             success, frame = camera.read()
             if not success:
@@ -506,7 +649,7 @@ def main():
             result = landmarker.detect_for_video(mp_image, timestamp_ms)
             hands = result.hand_landmarks or []
 
-            come_trigger = go_trigger = hello_trigger = goodbye_trigger = False
+            come_trigger = go_trigger = hello_trigger = goodbye_trigger = repeat_trigger = False
             pose_ok = False
             come_state = come_detector.state
             go_state = go_detector.state
@@ -518,9 +661,12 @@ def main():
             beside_face = False
             hello_status = "NO HAND"
             goodbye_status = "NO HAND"
+            repeat_status = "NO HAND"
 
             # Two-hand dynamic gestures. Left/right order is based on screen x.
             if len(hands) >= 2:
+                repeat_detector.reset_tracking()
+                repeat_detector.status = "USE ONE HAND FOR REPEAT"
                 left, right = sort_hands(hands[:2], width, height)
                 la, lt = left[2], left[3]
                 ra, rt = right[2], right[3]
@@ -552,6 +698,20 @@ def main():
             # Single-hand HELLO/GOODBYE use the first detected hand if present.
             if hands:
                 hand = hands[0]
+                # REPEAT is intentionally evaluated only with exactly one hand.
+                if len(hands) == 1:
+                    repeat_trigger = repeat_detector.update(hand, now)
+                    repeat_status = repeat_detector.status
+                    if repeat_trigger:
+                        print("REPEAT!")
+                        speak_gesture("REPEAT")
+                        repeat_display_until = now + REPEAT_DISPLAY_SECONDS
+                        wave_history.clear()
+                else:
+                    repeat_detector.reset_tracking()
+                    repeat_detector.status = "USE ONE HAND FOR REPEAT"
+                    repeat_status = repeat_detector.status
+
                 draw_hand(frame, hand)
                 center = get_hand_center(hand)
                 extended_count = get_extended_count(hand)
@@ -585,12 +745,17 @@ def main():
                     wave_history.clear()
                     hello_status = "GOODBYE SEQUENCE ACTIVE"
             else:
+                repeat_detector.reset_tracking()
+                repeat_detector.status = "NO HAND"
+                repeat_status = repeat_detector.status
                 wave_history.clear()
                 goodbye_trigger, goodbye_status, fold_cycles = goodbye_detector.update(
                     "UNKNOWN",False,now,hand_present=False)
 
             # Result overlay: show most recent active label with clear priority.
-            if now < hello_display_until:
+            if now < repeat_display_until:
+                active_gesture = "REPEAT"
+            elif now < hello_display_until:
                 active_gesture = "HELLO"
             elif now < goodbye_display_until:
                 active_gesture = "GOODBYE"
@@ -611,6 +776,7 @@ def main():
                     (f"HANDS: {len(hands)} | FACE: {'YES' if face_detected else 'NO'}",(25,150)),
                     (f"HAND STATE: {hand_state} | EXT/FOLD: {extended_count}/{folded_count}",(25,180)),
                     (f"GOODBYE: {goodbye_status}",(25,210)),
+                    (f"REPEAT: {repeat_status} | ROT: {repeat_detector.last_rotation:.0f} deg | DIR: {repeat_detector.last_consistency:.2f}",(25,360)),
                     (f"HELLO: {hello_status} | WAVE CHANGES: {hello_direction_changes}",(25,240)),
                     (f"COME STATE: {come_state} | ROT: {come_detector.rotations[0]:.0f}/{come_detector.rotations[1]:.0f} | PATH: {come_detector.path_lengths[0]:.0f}/{come_detector.path_lengths[1]:.0f}",(25,270)),
                     (f"GO STATE: {go_state} | ROT: {go_detector.rotations[0]:.0f}/{go_detector.rotations[1]:.0f} | PATH: {go_detector.path_lengths[0]:.0f}/{go_detector.path_lengths[1]:.0f}",(25,300)),
@@ -626,9 +792,8 @@ def main():
                 cv2.putText(frame,"COME!",(25,height-155),cv2.FONT_HERSHEY_SIMPLEX,1.2,(255,255,0),4)
             if now < go_display_until:
                 cv2.putText(frame,"GO!",(25,height-205),cv2.FONT_HERSHEY_SIMPLEX,1.2,(255,0,255),4)
-
-            cv2.namedWindow("AI Hand Gestures", cv2.WINDOW_NORMAL)
-            cv2.resizeWindow("AI Hand Gestures", 1280, 720)
+            if now < repeat_display_until:
+                cv2.putText(frame,"REPEAT!",(25,height-255),cv2.FONT_HERSHEY_SIMPLEX,1.2,(0,255,0),4)
 
             cv2.imshow("AI Hand Gestures", frame)
             if cv2.waitKey(1)&0xFF == ord('q'):
